@@ -36,9 +36,14 @@ export const checkDockerHealth = async (): Promise<boolean> => {
 const sanitizeLog = (message: string): string => {
     if (!message) return '';
     let clean = message;
-    // Remove base64 data URIs
-    clean = clean.replace(/data:[^;]+;base64,[^"'\s]+/g, '[Base64 Data Omitted]');
-    // Truncate extremely long strings (likely stack traces with minified code)
+    
+    // 1. Remove standard Data URIs
+    clean = clean.replace(/data:[a-zA-Z0-9\/]+;base64,[a-zA-Z0-9+/=]+/g, '[Base64 Data Omitted]');
+    
+    // 2. Remove long continuous strings (often stack trace dumps of base64)
+    clean = clean.replace(/[a-zA-Z0-9+/=]{200,}/g, '[Long Base64 String Omitted]');
+
+    // 3. Truncate overall length if still huge
     if (clean.length > 500) {
         clean = clean.substring(0, 500) + '... [Truncated]';
     }
@@ -46,11 +51,12 @@ const sanitizeLog = (message: string): string => {
 };
 
 /**
- * Adds a white border (padding) around the image.
- * This is critical for Tesseract to prevent "edge cropping" of text.
- * Uses 20% of image max dimension as padding.
+ * Enhances image quality for OCR:
+ * 1. Resize to max 2000px width (Optimal for Tesseract)
+ * 2. Grayscale (Reduces color noise from badges)
+ * 3. Padding (15%)
  */
-const addWhiteBorder = (file: File, onLog?: (msg: string, level: any) => void): Promise<File> => {
+const enhanceAndPadImage = (file: File, onLog?: (msg: string, level: any) => void): Promise<File> => {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = (e) => {
@@ -62,27 +68,58 @@ const addWhiteBorder = (file: File, onLog?: (msg: string, level: any) => void): 
           return reject(new Error('Could not get canvas context'));
         }
 
-        const padding = Math.floor(Math.max(img.width, img.height) * 0.2);
+        // 1. Resize Logic (Target ~2000px width for A4-like density)
+        const MAX_WIDTH = 2000;
+        let width = img.width;
+        let height = img.height;
+        
+        if (width > MAX_WIDTH) {
+            const scale = MAX_WIDTH / width;
+            width = Math.floor(width * scale);
+            height = Math.floor(height * scale);
+            onLog?.(`Resizing image from ${img.width}x${img.height} to ${width}x${height} for optimal OCR...`, 'info');
+        } else {
+            onLog?.(`Using native resolution ${width}x${height}...`, 'info');
+        }
 
-        canvas.width = img.width + (padding * 2);
-        canvas.height = img.height + (padding * 2);
+        const padding = Math.floor(Math.max(width, height) * 0.15); // 15% Padding
+        canvas.width = width + (padding * 2);
+        canvas.height = height + (padding * 2);
 
+        // Fill White Background
         ctx.fillStyle = '#FFFFFF';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
-        ctx.drawImage(img, padding, padding);
+
+        // Draw Image (Resized)
+        ctx.drawImage(img, padding, padding, width, height);
+        
+        // 2. Apply Grayscale (Luminosity) directly to pixel data
+        // This removes color distractions (like green badges) better than filters
+        const imageData = ctx.getImageData(padding, padding, width, height);
+        const data = imageData.data;
+        for (let i = 0; i < data.length; i += 4) {
+            const r = data[i];
+            const g = data[i + 1];
+            const b = data[i + 2];
+            // Luminosity formula: 0.21 R + 0.72 G + 0.07 B
+            const v = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            data[i] = data[i + 1] = data[i + 2] = v;
+        }
+        ctx.putImageData(imageData, padding, padding);
+        onLog?.('Applied Grayscale (Luminosity) filter', 'info');
         
         canvas.toBlob((blob) => {
           if (blob) {
             resolve(new File([blob], file.name, { type: 'image/jpeg' }));
           } else {
-            reject(new Error('Padding Canvas to Blob failed'));
+            reject(new Error('Canvas to Blob failed'));
           }
         }, 'image/jpeg', 0.95);
       };
-      img.onerror = () => reject(new Error('Failed to load image for padding'));
+      img.onerror = () => reject(new Error('Failed to load image for enhancement'));
       img.src = e.target?.result as string;
     };
-    reader.onerror = () => reject(new Error('Failed to read file for padding'));
+    reader.onerror = () => reject(new Error('Failed to read file for enhancement'));
     reader.readAsDataURL(file);
   });
 };
@@ -134,7 +171,7 @@ const rotateImageCanvas = (file: File, angleDegrees: number): Promise<File> => {
       img.onerror = () => reject(new Error('Failed to load image for rotation'));
       img.src = e.target?.result as string;
     };
-    reader.onerror = () => reject(new Error('Failed to read file for rotation'));
+    reader.onerror = () => reject(new Error('Failed to load image for rotation'));
     reader.readAsDataURL(file);
   });
 };
@@ -153,24 +190,30 @@ const detectOrientationOSD = async (
 ): Promise<number> => {
   let worker = null;
   try {
-    // FIX: Initialize specifically with 'osd' model and OEM 0 (Legacy)
-    // This is the most stable way to run Orientation Detection.
-    onLog?.('Initializing OSD Worker (osd / OEM 0)...', 'info');
+    // FIX: Initialize specifically with 'osd' language to ensure Legacy engine availability
+    onLog?.('Initializing OSD Worker (osd / OEM 3)...', 'info');
     
-    worker = await createWorker('osd', 0, {
+    worker = await createWorker('osd', 3, {
       logger: (m) => {
-          if (m.status === 'loading tesseract core') onLog?.('Loading Tesseract Core...', 'info');
+          if (m.status.includes('loading')) onLog?.(`[Tesseract OSD] ${m.status}`, 'info');
       } 
     });
+    
+    onLog?.('Loading OSD trained data...', 'info');
+    await worker.loadLanguage('osd');
+    
+    onLog?.('Initializing with "osd" language...', 'info');
+    await worker.initialize('osd');
 
     await worker.setParameters({
-        tessedit_pageseg_mode: '0', // PSM 0: Orientation and Script Detection Only
+        tessedit_pageseg_mode: '0', // PSM 0: Orientation Only
     });
     
     const result = await worker.detect(file);
     
     if (result && result.data) {
-        onLog?.(`[Verbatim] OSD Output: ${JSON.stringify(result.data)}`, 'info');
+        const safeOutput = sanitizeLog(JSON.stringify(result.data));
+        onLog?.(`[Verbatim] OSD Output: ${safeOutput}`, 'info');
         return result.data.orientation_degrees;
     }
     return 0;
@@ -193,7 +236,7 @@ const getImageDimensions = (file: File): Promise<{width: number, height: number}
 };
 
 /**
- * Preprocesses image: Convert -> Counter-Rotate (EXIF) -> OSD Check -> Rotate -> Pad
+ * Preprocesses image: Convert -> Counter-Rotate (EXIF) -> OSD Check -> Rotate -> Enhance/Pad
  */
 export const preprocessImage = async (
   file: File,
@@ -217,7 +260,6 @@ export const preprocessImage = async (
         
         const dims = await getImageDimensions(processedFile);
         onLog?.(`[Verbatim] Converted Dimensions: ${dims.width}x${dims.height}`, 'info');
-        
       } catch (e) {
         console.error("HEIC conversion failed:", e);
         throw new Error("Failed to convert HEIC image.");
@@ -233,7 +275,6 @@ export const preprocessImage = async (
           if (orientation) {
             onLog?.(`[Verbatim] EXIF Orientation: ${orientation}`, 'info');
             // Counter-Rotate: Apply negative of standard correction
-            // EXIF 6 (90 CW) -> Rotate -90 (CCW)
             switch (orientation) {
                 case 3: exifAngle = -180; break; 
                 case 6: exifAngle = -90; break; 
@@ -255,10 +296,7 @@ export const preprocessImage = async (
   const osdAngle = await detectOrientationOSD(processedFile, onLog);
   
   if (osdAngle !== 0 && osdAngle !== 360) {
-      // If OSD detects rotation (e.g. 180 aka Upside Down), we apply correction.
-      // Correction = -Detected (Counter Clockwise)
       const correctionAngle = -osdAngle;
-      
       onLog?.(`OSD Correction Needed. Rotating ${correctionAngle}° (Detected: ${osdAngle}°)...`, 'info');
       processedFile = await rotateImageCanvas(processedFile, correctionAngle);
       onLog?.('OSD correction applied', 'success');
@@ -266,12 +304,12 @@ export const preprocessImage = async (
       onLog?.('Orientation verified upright (OSD 0°)', 'info');
   }
   
-  // 4. Add White Border (Padding 20%)
+  // 4. Enhance & Pad
   try {
-      onLog?.('Applying padding (20%) for edge detection...', 'info');
-      processedFile = await addWhiteBorder(processedFile, onLog);
+      onLog?.('Enhancing image (Resize/Grayscale/Pad)...', 'info');
+      processedFile = await enhanceAndPadImage(processedFile, onLog);
   } catch (e) {
-      console.warn("Padding failed", e);
+      console.warn("Enhancement failed", e);
   }
 
   return processedFile;
@@ -322,12 +360,27 @@ export const processDocumentWithTesseract = async (
 
   try {
     onLog?.('Initializing Tesseract worker (OEM 3)...', 'info');
-    worker = await createWorker('eng', 3);
+    
+    // VERBOSE LOGGER: Log all status updates
+    worker = await createWorker('eng', 3, {
+        logger: (m) => {
+            const pct = Math.floor(m.progress * 100);
+            if (m.status === 'recognizing text') {
+                // Throttle progress logs to avoid freezing UI (every 10%)
+                if (pct % 10 === 0) {
+                    onLog?.(`[Tesseract] Status: ${m.status} (${pct}%)`, 'info');
+                }
+            } else {
+                onLog?.(`[Tesseract] Status: ${m.status}`, 'info');
+            }
+        }
+    });
     
     await worker.setParameters({
-        tessedit_pageseg_mode: '6', // PSM 6: Assume a single uniform block of text. Good for columns.
+        tessedit_pageseg_mode: '1', // PSM 1: Auto+OSD. Best for multi-column lists.
         preserve_interword_spaces: '1',
-        user_defined_dpi: '300', // Improve accuracy for small text
+        user_defined_dpi: '300', 
+        tessedit_do_invert: '0', // DISABLE inverted text detection (ignores dark badges)
     });
 
     onLog?.('Recognizing text...', 'info');
@@ -343,7 +396,7 @@ export const processDocumentWithTesseract = async (
       const structure = {
         engine: "tesseract-wasm",
         oem: "3",
-        psm: "6",
+        psm: "1",
         confidence: result.data.confidence,
         blocks: result.data.blocks?.map(block => ({
           text: block.text.trim(),
