@@ -1,0 +1,6 @@
+flask==3.0.0
+flask-cors==4.0.0
+paddlepaddle==2.6.0
+paddleocr>=2.7.0.3
+opencv-python-headless==4.8.1.78
+numpy<2.0.0

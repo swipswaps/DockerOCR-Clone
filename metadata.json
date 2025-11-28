@@ -1,0 +1,5 @@
+{
+  "name": "DockerOCR Web Client",
+  "description": "Web interface for local Dockerized PaddleOCR engine. Features real-time logs, health monitoring, and structured extraction.",
+  "requestFramePermissions": []
+}
