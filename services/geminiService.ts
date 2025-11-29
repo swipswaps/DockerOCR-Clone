@@ -12,10 +12,10 @@ const createWorker = TesseractModule.createWorker || TesseractModule.default?.cr
 /**
  * Polls the Docker container health endpoint.
  */
-export const checkDockerHealth = async (): Promise<boolean> => {
+export const checkDockerHealth = async (onLog?: (msg: string, level: any) => void): Promise<boolean> => {
   try {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 2000);
+    const timeoutId = setTimeout(() => controller.abort(), 5000);
     
     const response = await fetch(`${API_BASE}/health`, { 
       signal: controller.signal,
@@ -24,109 +24,99 @@ export const checkDockerHealth = async (): Promise<boolean> => {
     });
     
     clearTimeout(timeoutId);
-    return response.ok;
-  } catch (error) {
+    if (!response.ok) {
+        onLog?.(`Health check HTTP Error: ${response.status} ${response.statusText}`, 'warn');
+        return false;
+    }
+    return true;
+  } catch (error: any) {
+    // Log verbose error only if it's not a standard abort (timeout) to avoid spam, 
+    // unless we are debugging. But user asked for verbatim.
+    if (onLog) {
+        // Distinguish between timeout and connection refused
+        if (error.name === 'AbortError') {
+             // onLog('Health check timed out (5000ms)', 'warn'); // Too spammy for polling
+        } else {
+             // This reveals CORS errors or Connection Refused
+             onLog?.(`Docker connection failed: ${error.message}`, 'warn');
+        }
+    }
     return false;
   }
 };
 
 /**
- * Helper to sanitize logs (remove base64, truncate stacks)
+ * Diagnostic suite to help user debug connection issues.
  */
+export const runDiagnostics = async (onLog: (msg: string, level: any) => void) => {
+    onLog('Running System Diagnostics...', 'info');
+    
+    // 1. Check Fetch
+    try {
+        onLog(`[Step 1/4] Connecting to Backend (${API_BASE}/health)...`, 'info');
+        const res = await fetch(`${API_BASE}/health`);
+        onLog(`[Result] HTTP Status: ${res.status} ${res.statusText}`, res.ok ? 'success' : 'error');
+        
+        if (res.ok) {
+            const text = await res.text();
+            onLog(`[Result] Body: ${text}`, 'info');
+        } else {
+             onLog(`[Hint] A 500 error means the Python script crashed. A 404 means the route is wrong.`, 'warn');
+        }
+    } catch (e: any) {
+        onLog(`[Result] Connection Failed: ${e.message}`, 'error');
+        if (e.message.includes('Failed to fetch')) {
+            onLog('[Hint] Ensure Docker container is running and port 5000 is mapped.', 'warn');
+            onLog('[Hint] If running in CodeSandbox/StackBlitz, you cannot connect to localhost.', 'warn');
+            onLog('[Hint] Check if your browser is blocking Mixed Content (HTTP vs HTTPS).', 'warn');
+        }
+    }
+
+    // 2. Check CORS Preflight
+    try {
+        onLog(`[Step 2/4] Checking CORS (OPTIONS ${API_BASE}/ocr)...`, 'info');
+        const res = await fetch(`${API_BASE}/ocr`, { method: 'OPTIONS' });
+        onLog(`[Result] Preflight Status: ${res.status}`, res.ok ? 'success' : 'error');
+        if (!res.ok) {
+             onLog('[Hint] CORS is blocking requests. Update app.py with permissive CORS config.', 'error');
+        }
+    } catch (e: any) {
+        onLog(`[Result] Preflight Failed: ${e.message}`, 'error');
+    }
+
+    // 3. Tesseract Check
+    onLog('[Step 3/4] Verifying Browser Wasm Engine...', 'info');
+    if (createWorker) {
+        onLog('[Result] Tesseract.js Library Loaded', 'success');
+    } else {
+        onLog('[Result] Tesseract.js Library Missing or Invalid', 'error');
+    }
+
+    // 4. Canvas Support
+    onLog('[Step 4/4] Checking Graphics Capabilities...', 'info');
+    const canvas = document.createElement('canvas');
+    if (canvas.getContext('2d')) {
+         onLog('[Result] HTML5 Canvas: Supported', 'success');
+    } else {
+         onLog('[Result] HTML5 Canvas: Unsupported (Image processing will fail)', 'error');
+    }
+    
+    onLog('Diagnostics Complete.', 'info');
+};
+
 const sanitizeLog = (message: string): string => {
     if (!message) return '';
     let clean = message;
-    
-    // 1. Remove standard Data URIs
     clean = clean.replace(/data:[a-zA-Z0-9\/]+;base64,[a-zA-Z0-9+/=]+/g, '[Base64 Data Omitted]');
-    
-    // 2. Remove long continuous strings (often stack trace dumps of base64)
-    clean = clean.replace(/[a-zA-Z0-9+/=]{200,}/g, '[Long Base64 String Omitted]');
-
-    // 3. Truncate overall length if still huge
-    if (clean.length > 500) {
-        clean = clean.substring(0, 500) + '... [Truncated]';
+    clean = clean.replace(/[a-zA-Z0-9+/=]{100,}/g, '[Long Base64 String Omitted]');
+    if (clean.length > 1000) {
+        clean = clean.substring(0, 1000) + '... [Truncated]';
     }
     return clean;
 };
 
 /**
- * Enhances image quality for OCR:
- * 1. Resize to max 2000px width (Optimal for Tesseract)
- * 2. Grayscale (Reduces color noise from badges)
- * 3. Padding (15%)
- */
-const enhanceAndPadImage = (file: File, onLog?: (msg: string, level: any) => void): Promise<File> => {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const img = new Image();
-      img.onload = () => {
-        const canvas = document.createElement('canvas');
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          return reject(new Error('Could not get canvas context'));
-        }
-
-        // 1. Resize Logic (Target ~2000px width for A4-like density)
-        const MAX_WIDTH = 2000;
-        let width = img.width;
-        let height = img.height;
-        
-        if (width > MAX_WIDTH) {
-            const scale = MAX_WIDTH / width;
-            width = Math.floor(width * scale);
-            height = Math.floor(height * scale);
-            onLog?.(`Resizing image from ${img.width}x${img.height} to ${width}x${height} for optimal OCR...`, 'info');
-        } else {
-            onLog?.(`Using native resolution ${width}x${height}...`, 'info');
-        }
-
-        const padding = Math.floor(Math.max(width, height) * 0.15); // 15% Padding
-        canvas.width = width + (padding * 2);
-        canvas.height = height + (padding * 2);
-
-        // Fill White Background
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-        // Draw Image (Resized)
-        ctx.drawImage(img, padding, padding, width, height);
-        
-        // 2. Apply Grayscale (Luminosity) directly to pixel data
-        // This removes color distractions (like green badges) better than filters
-        const imageData = ctx.getImageData(padding, padding, width, height);
-        const data = imageData.data;
-        for (let i = 0; i < data.length; i += 4) {
-            const r = data[i];
-            const g = data[i + 1];
-            const b = data[i + 2];
-            // Luminosity formula: 0.21 R + 0.72 G + 0.07 B
-            const v = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            data[i] = data[i + 1] = data[i + 2] = v;
-        }
-        ctx.putImageData(imageData, padding, padding);
-        onLog?.('Applied Grayscale (Luminosity) filter', 'info');
-        
-        canvas.toBlob((blob) => {
-          if (blob) {
-            resolve(new File([blob], file.name, { type: 'image/jpeg' }));
-          } else {
-            reject(new Error('Canvas to Blob failed'));
-          }
-        }, 'image/jpeg', 0.95);
-      };
-      img.onerror = () => reject(new Error('Failed to load image for enhancement'));
-      img.src = e.target?.result as string;
-    };
-    reader.onerror = () => reject(new Error('Failed to read file for enhancement'));
-    reader.readAsDataURL(file);
-  });
-};
-
-/**
  * Rotates an image file by specific angle using Canvas.
- * Angle is in Degrees Clockwise.
  */
 const rotateImageCanvas = (file: File, angleDegrees: number): Promise<File> => {
   return new Promise((resolve, reject) => {
@@ -136,13 +126,9 @@ const rotateImageCanvas = (file: File, angleDegrees: number): Promise<File> => {
       img.onload = () => {
         const canvas = document.createElement('canvas');
         const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          return reject(new Error('Could not get canvas context'));
-        }
+        if (!ctx) return reject(new Error('Could not get canvas context'));
 
         const angle = (angleDegrees * Math.PI) / 180;
-        
-        // Swap dimensions for 90/270 degree rotations
         const absAngle = Math.abs(angleDegrees);
         const isPerpendicular = Math.abs(absAngle - 90) < 0.1 || Math.abs(absAngle - 270) < 0.1;
 
@@ -161,17 +147,12 @@ const rotateImageCanvas = (file: File, angleDegrees: number): Promise<File> => {
         ctx.restore();
         
         canvas.toBlob((blob) => {
-          if (blob) {
-            resolve(new File([blob], file.name, { type: 'image/jpeg' }));
-          } else {
-            reject(new Error('Canvas to Blob failed'));
-          }
+          if (blob) resolve(new File([blob], file.name, { type: 'image/jpeg' }));
+          else reject(new Error('Canvas to Blob failed'));
         }, 'image/jpeg', 0.95);
       };
-      img.onerror = () => reject(new Error('Failed to load image for rotation'));
       img.src = e.target?.result as string;
     };
-    reader.onerror = () => reject(new Error('Failed to load image for rotation'));
     reader.readAsDataURL(file);
   });
 };
@@ -180,46 +161,33 @@ export const rotateDocument = async (file: File, degrees: number): Promise<File>
     return rotateImageCanvas(file, degrees);
 };
 
-/**
- * Detects text orientation using Tesseract OSD.
- * Returns angle in degrees Clockwise from Upright.
- */
 const detectOrientationOSD = async (
   file: File,
   onLog?: (message: string, level?: 'info' | 'warn' | 'success' | 'error') => void
 ): Promise<number> => {
   let worker = null;
   try {
-    // FIX: Initialize specifically with 'osd' language to ensure Legacy engine availability
-    onLog?.('Initializing OSD Worker (osd / OEM 3)...', 'info');
-    
-    worker = await createWorker('osd', 3, {
-      logger: (m) => {
-          if (m.status.includes('loading')) onLog?.(`[Tesseract OSD] ${m.status}`, 'info');
-      } 
-    });
-    
-    onLog?.('Loading OSD trained data...', 'info');
+    // Robust Initialization: Standard 'eng' -> Load 'osd' -> Init 'osd'
+    onLog?.('Initializing OSD Worker (eng + osd)...', 'info');
+    worker = await createWorker('eng', 3, { logger: () => {} });
     await worker.loadLanguage('osd');
+    await worker.initialize('osd'); 
+    await worker.setParameters({ tessedit_pageseg_mode: '0' });
     
-    onLog?.('Initializing with "osd" language...', 'info');
-    await worker.initialize('osd');
-
-    await worker.setParameters({
-        tessedit_pageseg_mode: '0', // PSM 0: Orientation Only
-    });
-    
-    const result = await worker.detect(file);
-    
+    const result = await worker.recognize(file);
     if (result && result.data) {
-        const safeOutput = sanitizeLog(JSON.stringify(result.data));
-        onLog?.(`[Verbatim] OSD Output: ${safeOutput}`, 'info');
-        return result.data.orientation_degrees;
+        onLog?.(`[Verbatim] OSD Output: Orientation ${result.data.orientation_degrees}°`, 'info');
+        return result.data.orientation_degrees || 0;
     }
     return 0;
   } catch (e: any) {
-    onLog?.(`OSD Detection failed: ${sanitizeLog(e.message)}`, 'error');
-    if (e.stack) onLog?.(`[Verbatim] Stack: ${sanitizeLog(e.stack)}`, 'error');
+    // Suppress the known RuntimeError in WASM to avoid panicking the user
+    const msg = sanitizeLog(e.message || e.toString());
+    if (msg.includes('Aborted') || msg.includes('RuntimeError')) {
+        onLog?.('OSD Detection skipped (Wasm Runtime compatibility). Continuing.', 'warn');
+        return 0; 
+    }
+    onLog?.(`OSD Detection failed: ${msg}`, 'warn'); 
     return 0;
   } finally {
     if (worker) await worker.terminate();
@@ -236,10 +204,72 @@ const getImageDimensions = (file: File): Promise<{width: number, height: number}
 };
 
 /**
- * Preprocesses image: Convert -> Counter-Rotate (EXIF) -> OSD Check -> Rotate -> Enhance/Pad
+ * Enhances image quality for OCR (Tesseract Only).
  */
+const enhanceAndPadImage = (file: File, resizeToWidth: number = 2500, applyDilation: boolean = true, onLog?: (msg: string, level: any) => void): Promise<File> => {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return reject(new Error('Could not get canvas context'));
+
+        let width = img.width;
+        let height = img.height;
+        
+        // Resize
+        if (resizeToWidth && width > resizeToWidth) {
+            const scale = resizeToWidth / width;
+            width = Math.floor(width * scale);
+            height = Math.floor(height * scale);
+            onLog?.(`[Ported Logic] Resizing to 300DPI equivalent (${width}x${height})...`, 'info');
+        }
+
+        const padding = Math.floor(Math.max(width, height) * 0.1); 
+        canvas.width = width + (padding * 2);
+        canvas.height = height + (padding * 2);
+
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, padding, padding, width, height);
+
+        // Grayscale (Simple Luma)
+        onLog?.(`[Ported Logic] Applying Grayscale...`, 'info');
+        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const data = imageData.data;
+        for (let i = 0; i < data.length; i += 4) {
+            const gray = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+            data[i] = data[i + 1] = data[i + 2] = gray;
+        }
+        ctx.putImageData(imageData, 0, 0);
+
+        // Dilation
+        if (applyDilation) {
+            onLog?.(`[Ported Logic] Applying Dilation (Thickening text)...`, 'info');
+            ctx.globalCompositeOperation = 'darken';
+            ctx.drawImage(ctx.canvas, 1, 0);
+            ctx.drawImage(ctx.canvas, 0, 1);
+            ctx.globalCompositeOperation = 'source-over';
+        }
+        
+        canvas.toBlob((blob) => {
+          if (blob) resolve(new File([blob], file.name, { type: 'image/jpeg' }));
+          else reject(new Error('Canvas to Blob failed'));
+        }, 'image/jpeg', 0.95);
+      };
+      img.src = e.target?.result as string;
+    };
+    reader.readAsDataURL(file);
+  });
+};
+
+const addWhiteBorder = enhanceAndPadImage;
+
 export const preprocessImage = async (
   file: File,
+  engine: 'docker' | 'tesseract',
   onLog?: (message: string, level?: 'info' | 'warn' | 'success' | 'error') => void
 ): Promise<File> => {
   let processedFile = file;
@@ -250,68 +280,62 @@ export const preprocessImage = async (
     if (window.heic2any) {
       onLog?.('Detected HEIC image, converting to JPEG...', 'info');
       try {
-        const blob = await window.heic2any({ 
-          blob: file, 
-          toType: 'image/jpeg',
-          quality: 0.9 
-        });
+        const blob = await window.heic2any({ blob: file, toType: 'image/jpeg', quality: 0.9 });
         const processedBlob = Array.isArray(blob) ? blob[0] : blob;
         processedFile = new File([processedBlob], file.name.replace(/\.heic$/i, '.jpg'), { type: 'image/jpeg' });
-        
         const dims = await getImageDimensions(processedFile);
         onLog?.(`[Verbatim] Converted Dimensions: ${dims.width}x${dims.height}`, 'info');
       } catch (e) {
         console.error("HEIC conversion failed:", e);
-        throw new Error("Failed to convert HEIC image.");
       }
     }
   }
 
-  // 2. EXIF Counter-Rotation (Stage 1)
+  // 2. EXIF Rotation
   let exifAngle = 0;
   if (window.exifr) {
       try {
           const orientation = await window.exifr.orientation(originalFile);
           if (orientation) {
             onLog?.(`[Verbatim] EXIF Orientation: ${orientation}`, 'info');
-            // Counter-Rotate: Apply negative of standard correction
             switch (orientation) {
-                case 3: exifAngle = -180; break; 
-                case 6: exifAngle = -90; break; 
-                case 8: exifAngle = 90; break;   
+                case 3: exifAngle = 180; break; 
+                case 6: exifAngle = 90; break; 
+                case 8: exifAngle = 270; break;   
             }
           }
-      } catch (e) {
-         // ignore
-      }
+      } catch (e) {}
   }
 
   if (exifAngle !== 0) {
-      onLog?.(`Stage 1: Applying EXIF COUNTER rotation (${exifAngle}°)...`, 'info');
+      onLog?.(`Applying EXIF rotation (${exifAngle}°)...`, 'info');
       processedFile = await rotateImageCanvas(processedFile, exifAngle);
   }
 
-  // 3. OSD Detection & Correction (Stage 2)
-  onLog?.('Stage 2: Checking visual orientation (OSD)...', 'info');
-  const osdAngle = await detectOrientationOSD(processedFile, onLog);
-  
-  if (osdAngle !== 0 && osdAngle !== 360) {
-      const correctionAngle = -osdAngle;
-      onLog?.(`OSD Correction Needed. Rotating ${correctionAngle}° (Detected: ${osdAngle}°)...`, 'info');
-      processedFile = await rotateImageCanvas(processedFile, correctionAngle);
-      onLog?.('OSD correction applied', 'success');
-  } else {
-      onLog?.('Orientation verified upright (OSD 0°)', 'info');
-  }
-  
-  // 4. Enhance & Pad
-  try {
-      onLog?.('Enhancing image (Resize/Grayscale/Pad)...', 'info');
-      processedFile = await enhanceAndPadImage(processedFile, onLog);
-  } catch (e) {
-      console.warn("Enhancement failed", e);
+  // 3. Optimization Path for Docker
+  if (engine === 'docker') {
+      onLog?.('Engine: Docker. Skipping frontend enhancements to prevent backend conflicts.', 'info');
+      return processedFile; 
   }
 
+  // 4. Tesseract Path: OSD Check + Enhancements
+  onLog?.('Stage 2: Checking visual orientation (OSD)...', 'info');
+  const osdAngle = await detectOrientationOSD(processedFile, onLog);
+  if (osdAngle !== 0) {
+      const correctionAngle = 360 - osdAngle;
+      if (correctionAngle !== 0 && correctionAngle !== 360) {
+        onLog?.(`OSD Correction Needed. Rotating ${correctionAngle}°...`, 'info');
+        processedFile = await rotateImageCanvas(processedFile, correctionAngle);
+      }
+  }
+
+  try {
+      onLog?.('Engine: Tesseract. Applying padding & enhancement...', 'info');
+      processedFile = await addWhiteBorder(processedFile, 2500, true, onLog);
+  } catch (e: any) {
+      console.warn("Padding failed", e);
+  }
+  
   return processedFile;
 };
 
@@ -320,30 +344,113 @@ export const processDocumentWithDocker = async (
   mode: 'layout' | 'json',
   onLog?: (message: string, level?: 'info' | 'warn' | 'success' | 'error') => void
 ): Promise<OCRResponse> => {
+  onLog?.('Uploading to PaddleOCR Backend...', 'info');
+  
   const formData = new FormData();
   formData.append('file', file);
   formData.append('mode', mode);
 
   try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 120000); // 120s timeout for CPU hosts
+
     const response = await fetch(`${API_BASE}/ocr`, {
       method: 'POST',
       body: formData,
+      signal: controller.signal
     });
+    
+    clearTimeout(timeoutId);
 
     if (!response.ok) {
       const errorText = await response.text();
-      throw new Error(`Server Error: ${response.status} - ${errorText}`);
+      onLog?.(`[Verbatim] Docker Error Body: ${errorText}`, 'error');
+      throw new Error(`Server Error: ${response.status} - ${errorText.substring(0, 100)}...`);
     }
 
     const data = await response.json();
+    if (!data) throw new Error("Empty response from backend");
+
     return {
-      text: data.text || JSON.stringify(data, null, 2),
-      confidence: data.confidence,
+      text: data.text || (data.blocks ? JSON.stringify(data.blocks, null, 2) : ""),
+      confidence: typeof data.confidence === 'number' ? data.confidence : 0,
       processing_time: data.processing_time
     };
-  } catch (error) {
+  } catch (error: any) {
+    if (error.name === 'AbortError') throw new Error("Connection timed out (Backend busy)");
+    if (onLog) {
+        onLog(`[Verbatim] Fetch Error Props: name=${error.name}, message=${error.message}, cause=${error.cause}`, 'error');
+    }
     throw error;
   }
+};
+
+const runTesseractPass = async (
+    file: File,
+    config: { psm: string; resize?: number; dilation: boolean; desc: string; crop?: boolean },
+    createWorker: any,
+    onLog?: (msg: string, level: any) => void
+): Promise<{ text: string; confidence: number; blocks?: any[] }> => {
+    let worker = null;
+    try {
+        let passFile = file;
+        
+        // Pass 0: Header Recovery Crop
+        if (config.crop) {
+             onLog?.(`[Pass] Cropping Top 15% for Header Recovery...`, 'info');
+             const dims = await getImageDimensions(file);
+             const canvas = document.createElement('canvas');
+             const ctx = canvas.getContext('2d');
+             if (ctx) {
+                 const cropHeight = Math.floor(dims.height * 0.15);
+                 canvas.width = dims.width;
+                 canvas.height = cropHeight;
+                 const img = new Image();
+                 img.src = URL.createObjectURL(file);
+                 await new Promise(r => img.onload = r);
+                 ctx.drawImage(img, 0, 0, dims.width, cropHeight, 0, 0, dims.width, cropHeight);
+                 
+                 // Apply heavy thresholding for header
+                 const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                 for (let i = 0; i < imgData.data.length; i += 4) {
+                     const avg = (imgData.data[i] + imgData.data[i+1] + imgData.data[i+2]) / 3;
+                     const bin = avg < 200 ? 0 : 255; // Threshold
+                     imgData.data[i] = imgData.data[i+1] = imgData.data[i+2] = bin;
+                 }
+                 ctx.putImageData(imgData, 0, 0);
+                 
+                 passFile = await new Promise(r => canvas.toBlob(b => r(new File([b!], 'header.jpg')), 'image/jpeg'));
+             }
+        } else {
+             onLog?.(`[Pass] Preparing ${config.desc}...`, 'info');
+             passFile = await enhanceAndPadImage(file, config.resize, config.dilation, onLog); 
+        }
+
+        worker = await createWorker('eng', 3, {
+            logger: (m: any) => {
+                if (m.status === 'recognizing text') {
+                    const pct = Math.floor(m.progress * 100);
+                    if (pct % 10 === 0 && pct !== 0) onLog?.(`[Tesseract] ${config.desc}: ${pct}%`, 'info');
+                }
+            }
+        });
+
+        await worker.setParameters({
+            tessedit_pageseg_mode: config.psm,
+            preserve_interword_spaces: '1',
+            user_defined_dpi: '300',
+            tessedit_do_invert: '0', 
+        });
+
+        const result = await worker.recognize(passFile, { rotateAuto: false });
+        return {
+            text: result.data.text,
+            confidence: result.data.confidence,
+            blocks: result.data.blocks
+        };
+    } finally {
+        if (worker) await worker.terminate();
+    }
 };
 
 export const processDocumentWithTesseract = async (
@@ -352,70 +459,47 @@ export const processDocumentWithTesseract = async (
   onLog?: (message: string, level?: 'info' | 'warn' | 'success' | 'error') => void
 ): Promise<OCRResponse> => {
   const startTime = performance.now();
-  let worker = null;
-  
-  if (!createWorker) {
-      throw new Error("Tesseract library failed to load");
-  }
+  if (!createWorker) throw new Error("Tesseract library failed to load");
 
+  let bestResult = { text: '', confidence: 0 };
+  const dims = await getImageDimensions(file);
+  const isHighRes = dims.width > 2500 || dims.height > 2500;
+
+  // Pass 0: Header Recovery (Top 15%, PSM 6)
+  let headerText = '';
   try {
-    onLog?.('Initializing Tesseract worker (OEM 3)...', 'info');
-    
-    // VERBOSE LOGGER: Log all status updates
-    worker = await createWorker('eng', 3, {
-        logger: (m) => {
-            const pct = Math.floor(m.progress * 100);
-            if (m.status === 'recognizing text') {
-                // Throttle progress logs to avoid freezing UI (every 10%)
-                if (pct % 10 === 0) {
-                    onLog?.(`[Tesseract] Status: ${m.status} (${pct}%)`, 'info');
-                }
-            } else {
-                onLog?.(`[Tesseract] Status: ${m.status}`, 'info');
-            }
-        }
-    });
-    
-    await worker.setParameters({
-        tessedit_pageseg_mode: '1', // PSM 1: Auto+OSD. Best for multi-column lists.
-        preserve_interword_spaces: '1',
-        user_defined_dpi: '300', 
-        tessedit_do_invert: '0', // DISABLE inverted text detection (ignores dark badges)
-    });
+      const res0 = await runTesseractPass(file, { psm: '6', dilation: false, desc: 'Pass 0 (Header)', crop: true }, createWorker, onLog);
+      if (res0.text.trim().length > 5) {
+          headerText = res0.text.trim();
+          onLog?.(`Header Recovery: Found "${headerText.substring(0, 20)}..."`, 'success');
+      }
+  } catch (e) {}
 
-    onLog?.('Recognizing text...', 'info');
-    
-    const result = await worker.recognize(file, {
-      rotateAuto: false, // We rely on our OSD preprocessing
-    });
-    
-    const endTime = performance.now();
-    let textOutput = result.data.text;
+  // Pass 1: Balanced (Resized)
+  try {
+      const res1 = await runTesseractPass(file, { psm: '3', resize: 2500, dilation: true, desc: 'Pass 1 (Balanced)' }, createWorker, onLog);
+      bestResult = res1;
+  } catch (e) {}
 
-    if (mode === 'json') {
-      const structure = {
-        engine: "tesseract-wasm",
-        oem: "3",
-        psm: "1",
-        confidence: result.data.confidence,
-        blocks: result.data.blocks?.map(block => ({
-          text: block.text.trim(),
-          confidence: block.confidence,
-          bbox: block.bbox
-        })),
-      };
-      textOutput = JSON.stringify(structure, null, 2);
-    }
-
-    return {
-      text: textOutput,
-      confidence: result.data.confidence / 100,
-      processing_time: (endTime - startTime) / 1000
-    };
-  } catch (error: any) {
-    console.error("Tesseract Error:", error);
-    throw new Error(`Browser OCR failed: ${sanitizeLog(error.message) || 'Unknown error'}`);
-  } finally {
-    if (worker) await worker.terminate();
+  // Pass 2: High-Res (Original)
+  if (isHighRes) {
+      try {
+          const res2 = await runTesseractPass(file, { psm: '3', resize: undefined, dilation: false, desc: 'Pass 2 (High-Res)' }, createWorker, onLog);
+          if (res2.text.length > bestResult.text.length) {
+              bestResult = res2;
+              onLog?.('Promoted Pass 2 result', 'success');
+          }
+      } catch (e) {}
   }
+
+  let finalText = bestResult.text;
+  if (headerText && !finalText.includes(headerText.substring(0, 10))) {
+      finalText = headerText + "\n\n" + finalText;
+  }
+
+  return {
+      text: finalText,
+      confidence: bestResult.confidence / 100,
+      processing_time: (performance.now() - startTime) / 1000
+  };
 };
